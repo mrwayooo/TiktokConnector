@@ -363,6 +363,8 @@ for (const t of tenants.values()) {
 /* Runtime ต่อผู้เช่า: คิว Gift + การเชื่อม TikTok                       */
 /* ------------------------------------------------------------------ */
 const MAX_QUEUE = 200;
+const MAX_RAW_EVENTS = 500;
+const MAX_RAW_EVENTS_PER_POLL = 20;
 const MAX_REPEAT = 20;
 let nextId = 1;
 const BOOT_ID = Date.now().toString(36); // ID ไม่ซ้ำแม้รีสตาร์ท
@@ -376,11 +378,13 @@ function getRuntime(k) {
     rt = {
       key: k,
       events: [],
+      rawEvents: [],
       state: 'idle',
       username: null,
       roomId: null,
       since: null,
       connection: null,
+      streamId: null,
       gen: 0,
       giftsSeen: 0,
       giftsQueued: 0,
@@ -396,6 +400,20 @@ function getRuntime(k) {
 }
 
 const RECENT_MAX = 20;
+
+// Raw TikTok events are polled by the current game's RulesStore. Keep this queue
+// separate from /api/events, whose ACTION payload is used by the older game.
+function enqueueRawEvent(rt, event) {
+  const raw = {
+    id: `${BOOT_ID}-raw${nextId++}`,
+    streamId: rt.streamId,
+    createdAt: Date.now(),
+    ...event,
+  };
+  rt.rawEvents.push(raw);
+  if (rt.rawEvents.length > MAX_RAW_EVENTS) rt.rawEvents.shift();
+  return raw;
+}
 
 // บัญชีที่ไม่มีชื่อ Roblox (บัญชี Test ที่ไม่ได้ใส่ชื่อ): Gift แสดงบนหน้าเว็บอย่างเดียว
 // บัญชี Test ที่ใส่ชื่อ Roblox: Gift เข้าเกมจริงเหมือนบัญชีปกติ
@@ -478,6 +496,16 @@ function handleLikes(rt, likeCount, username, source) {
   const oldTotal = rt.likeTotal;
   rt.likeTotal += likeCount;
 
+  if (source === 'tiktok') {
+    enqueueRawEvent(rt, {
+      type: 'like',
+      value: likeCount,
+      username: String(username).slice(0, 64),
+      likeUserTotal: newUser,
+      likeTotal: rt.likeTotal,
+    });
+  }
+
   const budget = { left: MAX_ACTIONS_PER_EVENT };
   let matched = 0;
   for (const rule of rulesOf(t)) {
@@ -516,6 +544,7 @@ function resetRuntime(rt) {
   rt.roomId = null;
   rt.since = null;
   rt.connection = null;
+  rt.streamId = null;
   rt.streaks.clear();
   rt.likeByUser.clear();
   rt.likeTotal = 0;
@@ -572,6 +601,13 @@ function handleGift(rt, data) {
   count = Math.min(count, MAX_REPEAT);
   if (count === 0) return;
 
+  enqueueRawEvent(rt, {
+    type: 'gift',
+    value: giftName.slice(0, 64),
+    count,
+    username: String(username).slice(0, 64),
+  });
+
   const matched = fireTrigger(rt, 'gift', { value: giftName, times: count, username, source: 'tiktok', label: giftName });
   if (!matched) {
     // ไม่มีกฎสำหรับ Gift นี้: แสดงบนหน้าเว็บให้ผู้เช่ารู้ชื่อจริง
@@ -605,12 +641,22 @@ function attachHandlers(rt, connection, gen) {
     });
   listen(WebcastEvent.CHAT, (d) => {
     const text = String(d.comment ?? '');
+    enqueueRawEvent(rt, { type: 'chat', value: text.slice(0, 200), username: String(viewerOf(d)).slice(0, 64) });
     fireTrigger(rt, 'chat', { value: text, username: viewerOf(d), source: 'tiktok', label: `แชท: ${text.slice(0, 30)}` });
   });
   listen(WebcastEvent.LIKE, (d) => handleLikes(rt, Number(d.likeCount) || 0, viewerOf(d), 'tiktok'));
-  listen(WebcastEvent.FOLLOW, (d) => fireTrigger(rt, 'follow', { username: viewerOf(d), source: 'tiktok', label: 'กดติดตาม' }));
-  listen(WebcastEvent.SHARE, (d) => fireTrigger(rt, 'share', { username: viewerOf(d), source: 'tiktok', label: 'แชร์ไลฟ์' }));
-  listen(WebcastEvent.MEMBER, (d) => fireTrigger(rt, 'join', { username: viewerOf(d), source: 'tiktok', label: 'เข้าห้องไลฟ์' }));
+  listen(WebcastEvent.FOLLOW, (d) => {
+    enqueueRawEvent(rt, { type: 'follow', username: String(viewerOf(d)).slice(0, 64) });
+    fireTrigger(rt, 'follow', { username: viewerOf(d), source: 'tiktok', label: 'กดติดตาม' });
+  });
+  listen(WebcastEvent.SHARE, (d) => {
+    enqueueRawEvent(rt, { type: 'share', username: String(viewerOf(d)).slice(0, 64) });
+    fireTrigger(rt, 'share', { username: viewerOf(d), source: 'tiktok', label: 'แชร์ไลฟ์' });
+  });
+  listen(WebcastEvent.MEMBER, (d) => {
+    enqueueRawEvent(rt, { type: 'join', username: String(viewerOf(d)).slice(0, 64) });
+    fireTrigger(rt, 'join', { username: viewerOf(d), source: 'tiktok', label: 'เข้าห้องไลฟ์' });
+  });
 
   connection.on(ControlEvent.DISCONNECTED, () => {
     if (gen !== rt.gen) return;
@@ -853,6 +899,7 @@ app.post('/api/connect', requireTenant, async (req, res) => {
   }
 
   const gen = ++rt.gen;
+  rt.streamId = `${BOOT_ID}-${nextId++}`;
   rt.state = 'connecting';
   rt.username = username;
   rt.lastError = null;
@@ -1301,6 +1348,27 @@ app.get('/api/events', requireBridgeKey, (req, res) => {
   if (!t || !isActive(t)) return res.json({ events: [] });
   const rt = getRuntime(key(t));
   res.json({ events: rt.events.splice(0, 20) });
+});
+
+// Raw TikTok stream for the current game's per-player Actions & Events rules.
+// Kept as a separate endpoint so older game versions can keep polling /api/events.
+app.get('/api/raw-events', requireBridgeKey, (req, res) => {
+  const player = typeof req.query.player === 'string' ? req.query.player.trim().slice(0, 40) : '';
+  const userId = typeof req.query.userId === 'string' ? req.query.userId.trim().slice(0, 20) : '';
+  if (!player && !userId) return res.status(400).json({ error: 'player or userId query parameter is required.' });
+
+  const tenant = tenantForPlayer(userId, player);
+  if (!tenant) return res.json({ linked: false, state: 'unlinked', events: [] });
+  if (!isActive(tenant)) return res.json({ linked: true, state: 'disabled', events: [] });
+
+  const rt = getRuntime(key(tenant));
+  res.json({
+    linked: true,
+    state: rt.state,
+    username: rt.username,
+    lastError: rt.lastError,
+    events: rt.rawEvents.splice(0, MAX_RAW_EVENTS_PER_POLL),
+  });
 });
 
 /* ------------------------------------------------------------------ */
