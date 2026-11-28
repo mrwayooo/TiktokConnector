@@ -627,13 +627,22 @@ function friendlyError(err) {
 }
 
 function handleGift(rt, data) {
-  const giftName = data.giftDetails?.giftName ?? data.giftName;
-  const giftType = data.giftDetails?.giftType ?? data.giftType;
-  const username = data.user?.uniqueId ?? data.uniqueId ?? 'UnknownViewer';
-  const userId = data.user?.userId ?? data.userId ?? username;
-  const repeatCount = Number.isInteger(data.repeatCount) ? data.repeatCount : 1;
+  const details = data?.giftDetails ?? data?.giftMessage?.giftDetails ?? {};
+  const giftName = details.giftName
+    ?? data?.extendedGiftInfo?.name
+    ?? data?.giftMessage?.extendedGiftInfo?.name
+    ?? data?.giftName;
+  const giftType = details.giftType ?? data?.giftType;
+  const username = data?.user?.uniqueId ?? data?.uniqueId ?? 'UnknownViewer';
+  const userId = data?.user?.userId ?? data?.userId ?? username;
+  const repeatCount = Number.isInteger(data?.repeatCount) ? data.repeatCount : 1;
 
-  if (typeof giftName !== 'string' || !giftName) return;
+  if (typeof giftName !== 'string' || !giftName) {
+    // Log only structural metadata; do not log viewer names or the full event payload.
+    const keys = data && typeof data === 'object' ? Object.keys(data).join(',') : typeof data;
+    console.warn(`[${rt.key}] TikTok GIFT event had no recognized gift name (giftId=${String(data?.giftId ?? 'unknown')}, keys=${keys})`);
+    return;
+  }
   rt.giftsSeen++;
 
   let count = 1;
