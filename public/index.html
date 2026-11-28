@@ -141,6 +141,11 @@
     .grid { display: grid; grid-template-columns: 1fr 1fr 150px 110px auto; gap: 10px; align-items: end; }
     .grid label { margin: 0 0 6px; font-size: 12px; }
     .grid input, .grid select { padding: 12px; }
+    .game-access { grid-column: 1 / -1; display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+    .game-access label { display: inline-flex; gap: 7px; align-items: center; margin: 0; cursor: pointer; }
+    .game-access input { width: auto; padding: 0; accent-color: #ff4f91; }
+    .game-picker { margin: 8px 0 18px; max-width: 360px; }
+    .game-picker label { margin-bottom: 6px; }
     @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } }
 
     .cred {
@@ -192,6 +197,10 @@
     <section id="tenantView" hidden>
       <h1>TikTok Connector</h1>
       <p class="who" id="tenantWho"></p>
+      <div class="game-picker">
+        <label for="gameSelect">Choose a game</label>
+        <select id="gameSelect" class="boxed" aria-label="Choose a game"></select>
+      </div>
       <p class="description">
         Connect your TikTok LIVE to your Roblox game.
         Enter your TikTok username to get started.
@@ -259,6 +268,11 @@
           </select></div>
         <div><label for="newDays">Days</label>
           <input id="newDays" class="boxed" type="number" min="1" max="3650" value="30" /></div>
+        <div class="game-access" aria-label="Games this account can use">
+          <strong>Allowed games:</strong>
+          <label><input id="newGameNova" type="checkbox" checked /> NovaRun</label>
+          <label><input id="newGameGhost" type="checkbox" /> GhostRun</label>
+        </div>
         <button class="small pink" type="submit" style="padding:14px 16px">Create</button>
       </form>
       <div id="adminMsg" class="msg" role="status" aria-live="polite"></div>
@@ -276,7 +290,7 @@
         <div class="table-wrap">
           <table>
             <thead><tr>
-              <th>ID</th><th>Game key</th><th>Roblox</th><th>Status</th><th>TikTok</th><th>Plan / Expires</th><th>Queue</th><th></th>
+              <th>ID</th><th>Game key</th><th>Roblox</th><th>Games</th><th>Status</th><th>TikTok</th><th>Plan / Expires</th><th>Queue</th><th></th>
             </tr></thead>
             <tbody id="tenantRows"></tbody>
           </table>
@@ -418,6 +432,16 @@
       const roblox = (me.plan === "test" ? "Test account · " : "") +
         (me.robloxName ? `Roblox: ${me.robloxName}` : "Roblox: not linked yet");
       $("tenantWho").append("Signed in as ", b, ` · ${roblox} · ${access}`);
+      const gameSelect = $("gameSelect");
+      gameSelect.innerHTML = "";
+      for (const game of (me.games || [])) {
+        const option = document.createElement("option");
+        option.value = game.id;
+        option.textContent = game.label;
+        gameSelect.appendChild(option);
+      }
+      currentGameId = me.selectedGame || me.games?.[0]?.id || null;
+      gameSelect.value = currentGameId || "";
       $("myKey").textContent = me.gameKey || "—";
       $("keyHint").textContent = me.bound
         ? `Linked to ${me.robloxName}. Join the game with this account to play.`
@@ -447,6 +471,7 @@
 
     let currentPlan = null;
     let currentRoblox = null;
+    let currentGameId = null;
 
     function renderRecent(list) {
       const ul = $("recentList");
@@ -458,7 +483,7 @@
         ul.appendChild(li);
         return;
       }
-      const label = { game: "sent to game", "web-only": "web only", "queue-full": "queue full", "no-rule": "no rule" };
+      const label = { game: "sent to game", queued: "queued for game", "web-only": "web only", "queue-full": "queue full", "no-rule": "no rule" };
       for (const g of list.slice(0, 10)) {
         const li = document.createElement("li");
         const time = document.createElement("span");
@@ -523,6 +548,25 @@
       } catch {}
     }
 
+    $("gameSelect").addEventListener("change", async () => {
+      const requestedGame = $("gameSelect").value;
+      if (!requestedGame || requestedGame === currentGameId) return;
+      $("gameSelect").disabled = true;
+      try {
+        const result = await api("/api/select-game", {
+          method: "POST", body: JSON.stringify({ gameId: requestedGame })
+        });
+        currentGameId = result.selectedGame;
+        $("mockResult").textContent = `Selected ${result.label}. Test Gift now uses this game's Actions.`;
+        await loadGifts();
+      } catch (error) {
+        $("gameSelect").value = currentGameId || "";
+        $("mockResult").textContent = error.message;
+      } finally {
+        $("gameSelect").disabled = false;
+      }
+    });
+
     $("connectForm").addEventListener("submit", async (event) => {
       event.preventDefault();
       const username = $("username").value.trim().replace(/^@/, "");
@@ -568,7 +612,11 @@
           body: JSON.stringify({ giftName: $("mockGift").value, username: "MockViewer", repeatCount: 1 })
         });
         const acts = (result.created || []).map((e) => e.ability);
-        $("mockResult").textContent = !result.matched
+        $("mockResult").textContent = result.gameId === "NovaRun"
+          ? result.queued
+            ? "Test Gift queued for NovaRun. Its saved ActionsPanel rule will handle it."
+            : "Web only (enter your key in NovaRun first)."
+          : !result.matched
           ? `No rule for ${$("mockGift").value}. Set one in game (Actions & Events).`
           : !currentRoblox
             ? `Web only (enter your key in game first): ${acts.join(", ")}`
@@ -638,7 +686,7 @@
         if (!tenants.length) {
           const tr = document.createElement("tr");
           const c = td("No tenants yet.");
-          c.colSpan = 8;
+          c.colSpan = 9;
           tr.appendChild(c);
           body.appendChild(tr);
           return;
@@ -653,6 +701,7 @@
           keyCell.append(code, btn("Copy", "", (e) => copyText(t.gameKey || "", e.target)));
           tr.appendChild(td(keyCell));
           tr.appendChild(td(t.robloxName ? (t.bound ? t.robloxName : `${t.robloxName} (not joined yet)`) : "Not bound"));
+          tr.appendChild(td((t.games || ["GhostRun"]).join(", ")));
           tr.appendChild(td(t.active ? tag("Active", "ok") : tag(t.disabled ? "Disabled" : "Expired", "bad")));
           tr.appendChild(td(t.tiktok ? `@${t.tiktok.username} (${t.tiktok.state})` : "—"));
           if (t.plan === "lifetime") tr.appendChild(td(tag("Lifetime", "ok")));
@@ -665,6 +714,12 @@
 
           const actions = document.createElement("div");
           actions.className = "actions";
+          actions.appendChild(btn("Games…", "", () => act(async () => {
+            const value = prompt(`Allowed games for ${t.id} (comma-separated): NovaRun, GhostRun`, (t.games || ["GhostRun"]).join(","));
+            if (value === null) return;
+            const games = [...new Set(value.split(",").map((x) => x.trim()).filter(Boolean))];
+            await api(`/api/admin/tenants/${encodeURIComponent(t.id)}`, { method: "PATCH", body: JSON.stringify({ games }) });
+          })));
           actions.appendChild(btn("Reset pw", "", () => act(async () => {
             if (!confirm(`Reset password for ${t.id}?`)) return;
             const r = await api(`/api/admin/tenants/${encodeURIComponent(t.id)}/reset-password`, { method: "POST" });
@@ -722,12 +777,18 @@
             id: $("newId").value.trim(),
             robloxName: $("newRoblox").value.trim(),
             plan: $("newPlan").value,
-            days: Number($("newDays").value || 0)
+            days: Number($("newDays").value || 0),
+            games: [
+              $("newGameNova").checked ? "NovaRun" : null,
+              $("newGameGhost").checked ? "GhostRun" : null,
+            ].filter(Boolean)
           })
         });
         showCreds(r.tenant.id, r.password, r.tenant.robloxName, r.tenant.gameKey);
         $("newId").value = "";
         $("newRoblox").value = "";
+        $("newGameNova").checked = true;
+        $("newGameGhost").checked = false;
         loadTenants();
       } catch (error) {
         adminMsg(error.message);
