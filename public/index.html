@@ -514,9 +514,10 @@
       $("disconnectBtn").textContent = connecting ? "Cancel" : "Disconnect";
 
       if (connected) {
+        const unnamed = Number(s.giftsUnnamed || 0) > 0 ? `, unnamed ${s.giftsUnnamed}` : "";
         setStatus(!currentRoblox
-          ? `Connected to @${s.username} · gifts seen ${s.giftsSeen}`
-          : `Connected to @${s.username} · gifts seen ${s.giftsSeen}, queued ${s.giftsQueued}`, "connected");
+          ? `Connected to @${s.username} · gifts seen ${s.giftsSeen}${unnamed}`
+          : `Connected to @${s.username} · gifts seen ${s.giftsSeen}, queued ${s.giftsQueued}${unnamed}`, "connected");
       } else if (connecting) {
         setStatus(`Connecting to @${s.username}...`, "idle");
       } else if (s.lastError) {
