@@ -404,7 +404,8 @@ for (const t of tenants.values()) {
 /* ------------------------------------------------------------------ */
 const MAX_QUEUE = 200;
 const MAX_RAW_EVENTS = 500;
-const MAX_RAW_EVENTS_PER_POLL = 20;
+const MAX_RAW_EVENTS_PER_POLL = 50; // keep equal to MaxEventsPerPoll in Roblox TikTokBridgeConfig
+const STALE_NON_GIFT_MS = 15000; // like/chat/join older than this are dropped so gifts never wait behind them
 const MAX_REPEAT = 20;
 let nextId = 1;
 const BOOT_ID = Date.now().toString(36); // ID ไม่ซ้ำแม้รีสตาร์ท
@@ -641,8 +642,8 @@ function handleGift(rt, data) {
     ?? data?.giftName
     ?? GIFT_ID_NAMES[data?.giftId];
   const giftType = details.giftType ?? data?.giftType;
-  const username = data?.user?.uniqueId ?? data?.uniqueId ?? 'UnknownViewer';
-  const userId = data?.user?.userId ?? data?.userId ?? username;
+  const username = viewerOf(data);
+  const userId = data?.user?.userId ?? data?.userId ?? data?.user?.id ?? username;
   const repeatCount = Number.isInteger(data?.repeatCount) ? data.repeatCount : 1;
 
   if (typeof giftName !== 'string' || !giftName) {
@@ -691,7 +692,19 @@ function handleGift(rt, data) {
   }
 }
 
-const viewerOf = (d) => d?.user?.uniqueId ?? d?.uniqueId ?? 'UnknownViewer';
+let warnedNoViewer = false;
+function viewerOf(d) {
+  const name = d?.user?.uniqueId ?? d?.uniqueId ?? d?.user?.nickname ?? d?.nickname;
+  if (typeof name === 'string' && name) return name;
+  if (!warnedNoViewer) {
+    warnedNoViewer = true;
+    // Log only field names (no personal data) to see where the viewer name lives.
+    const top = d && typeof d === 'object' ? Object.keys(d).join(',') : typeof d;
+    const user = d?.user && typeof d.user === 'object' ? Object.keys(d.user).join(',') : String(d?.user);
+    console.warn(`Viewer name not found. event keys=${top}; user keys=${user}`);
+  }
+  return 'UnknownViewer';
+}
 
 function attachHandlers(rt, connection, gen) {
   connection.on(WebcastEvent.GIFT, (data) => {
@@ -1527,7 +1540,13 @@ app.get('/api/raw-events', requireBridgeKey, (req, res) => {
   if (selectedGameFor(tenant) !== gameId) return res.json({ linked: false, state: 'different-game-selected', events: [] });
 
   const rt = getRuntime(key(tenant));
-  const matching = rt.rawEvents.filter((event) => (event.gameId || 'NovaRun') === gameId).slice(0, MAX_RAW_EVENTS_PER_POLL);
+  const nowMs = Date.now();
+  rt.rawEvents = rt.rawEvents.filter((e) => e.type === 'gift' || nowMs - e.createdAt < STALE_NON_GIFT_MS);
+  const forGame = rt.rawEvents.filter((event) => (event.gameId || 'NovaRun') === gameId);
+  const matching = [
+    ...forGame.filter((e) => e.type === 'gift'),
+    ...forGame.filter((e) => e.type !== 'gift'),
+  ].slice(0, MAX_RAW_EVENTS_PER_POLL);
   const consumed = new Set(matching.map((event) => event.id));
   rt.rawEvents = rt.rawEvents.filter((event) => !consumed.has(event.id));
   res.json({
@@ -1542,6 +1561,8 @@ app.get('/api/raw-events', requireBridgeKey, (req, res) => {
 /* ------------------------------------------------------------------ */
 /* Frontend                                                           */
 /* ------------------------------------------------------------------ */
+app.get('/favicon.ico', (_req, res) => res.status(204).end());
+
 app.get('/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
