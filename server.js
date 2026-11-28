@@ -757,7 +757,9 @@ function dropSessions(k) {
 }
 
 function hasBridgeKey(req) {
-  const k = req.get('x-bridge-key');
+  // Roblox HttpService only permits x-api-key and content-type headers.
+  // Keep x-bridge-key for existing clients while accepting Roblox's allowed header.
+  const k = req.get('x-api-key') || req.get('x-bridge-key');
   return typeof k === 'string' && safeEqual(k, API_KEY);
 }
 
