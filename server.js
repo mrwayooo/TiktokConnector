@@ -632,22 +632,29 @@ function friendlyError(err) {
 const GIFT_ID_NAMES = { 5655: 'Rose' };
 
 function handleGift(rt, data) {
-  const details = data?.giftDetails ?? data?.giftMessage?.giftDetails ?? {};
+  // tiktok-live-proto v3 puts gift info in `gift` (name/type/id); older versions use `giftDetails` (giftName/giftType).
+  const details = data?.giftDetails ?? data?.gift ?? data?.giftMessage?.giftDetails ?? {};
   rt.giftsSeen++; // Count every GIFT event, even if its name cannot be read.
 
   // Resolve a name from common payload shapes, then use the known giftId map.
   let giftName = details.giftName
+    ?? details.name
     ?? data?.extendedGiftInfo?.name
     ?? data?.giftMessage?.extendedGiftInfo?.name
     ?? data?.giftName
     ?? GIFT_ID_NAMES[data?.giftId];
-  const giftType = details.giftType ?? data?.giftType;
+  const giftType = details.giftType ?? details.type ?? data?.giftType;
   const username = viewerOf(data);
-  const userId = data?.user?.userId ?? data?.userId ?? data?.user?.id ?? username;
+  const userId = data?.user?.userId ?? data?.user?.idStr ?? data?.user?.id ?? data?.userId ?? username;
   const repeatCount = Number.isInteger(data?.repeatCount) ? data.repeatCount : 1;
 
   if (typeof giftName !== 'string' || !giftName) {
     rt.giftsUnnamed = (rt.giftsUnnamed ?? 0) + 1;
+    if (!rt._loggedGiftShape) {
+      rt._loggedGiftShape = true;
+      const gk = data?.gift && typeof data.gift === 'object' ? Object.keys(data.gift).join(',') : String(data?.gift);
+      console.warn(`[${rt.key}] gift struct keys=${gk}; gift.name=${JSON.stringify(data?.gift?.name)}`);
+    }
     // Log only structural metadata; do not log viewer names or the full event payload.
     const keys = data && typeof data === 'object' ? Object.keys(data).join(',') : typeof data;
     console.warn(`[${rt.key}] GIFT without name: giftId=${data?.giftId ?? 'unknown'}, keys=${keys}`);
@@ -694,7 +701,8 @@ function handleGift(rt, data) {
 
 let warnedNoViewer = false;
 function viewerOf(d) {
-  const name = d?.user?.uniqueId ?? d?.uniqueId ?? d?.user?.nickname ?? d?.nickname;
+  // v3 User has displayId (the @handle) instead of uniqueId
+  const name = d?.user?.uniqueId ?? d?.user?.displayId ?? d?.uniqueId ?? d?.user?.nickname ?? d?.nickname;
   if (typeof name === 'string' && name) return name;
   if (!warnedNoViewer) {
     warnedNoViewer = true;
