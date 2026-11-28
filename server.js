@@ -146,6 +146,46 @@ const TRIGGERS = [
 const TRIGGER_TYPES = new Set(TRIGGERS.map((t) => t.type));
 const CATALOG = { abilities: ABILITIES, gifts: GIFT_CATALOG, triggers: TRIGGERS };
 
+// A tenant may be assigned one or both games by an administrator.
+const GAMES = {
+  NovaRun: { id: 'NovaRun', label: 'NovaRun', placeId: 113714606088116, actionSource: 'roblox-rules' },
+  GhostRun: { id: 'GhostRun', label: 'GhostRun', placeId: 93799800108609, actionSource: 'connector-rules' },
+};
+const GAME_IDS = new Set(Object.keys(GAMES));
+
+function gamesFor(t) {
+  // Older tenants keep the existing connector actions as GhostRun access.
+  if (!Array.isArray(t?.games)) return ['GhostRun'];
+  const games = [...new Set(t.games.filter((id) => GAME_IDS.has(id)))];
+  return games.length ? games : ['GhostRun'];
+}
+
+function selectedGameFor(t) {
+  const games = gamesFor(t);
+  return games.includes(t?.selectedGame) ? t.selectedGame : games[0];
+}
+
+function parseGames(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.some((id) => !GAME_IDS.has(id))) return null;
+  return [...new Set(value)];
+}
+
+function resolveGameId(gameId, placeId) {
+  const hasPlaceId = placeId !== undefined && placeId !== null && placeId !== '';
+  if (gameId !== undefined && gameId !== null && gameId !== '') {
+    if (typeof gameId !== 'string' || !GAME_IDS.has(gameId)) return null;
+    if (!hasPlaceId) return gameId;
+    const place = Number(placeId);
+    return Number.isSafeInteger(place) && GAMES[gameId].placeId === place ? gameId : null;
+  }
+  if (hasPlaceId) {
+    const place = Number(placeId);
+    if (!Number.isSafeInteger(place)) return null;
+    return Object.values(GAMES).find((g) => g.placeId === place)?.id ?? null;
+  }
+  return 'GhostRun'; // backward compatibility for the original game poller
+}
+
 // กฎเริ่มต้น = ตาราง Gift เดิม (ใช้เมื่อผู้เช่ายังไม่เคยตั้งเอง)
 const DEFAULT_GIFT_RULES = [
   ['Rose', 'Tung1'], ['Finger Heart', 'Tung2'], ['Rosa', 'Tung3'],
@@ -403,16 +443,26 @@ const RECENT_MAX = 20;
 
 // Raw TikTok events are polled by the current game's RulesStore. Keep this queue
 // separate from /api/events, whose ACTION payload is used by the older game.
-function enqueueRawEvent(rt, event) {
+function enqueueRawEvent(rt, event, gameId = 'NovaRun') {
   const raw = {
     id: `${BOOT_ID}-raw${nextId++}`,
     streamId: rt.streamId,
     createdAt: Date.now(),
+    gameId,
     ...event,
   };
   rt.rawEvents.push(raw);
   if (rt.rawEvents.length > MAX_RAW_EVENTS) rt.rawEvents.shift();
   return raw;
+}
+
+function queueNovaRunEvent(rt, event) {
+  const tenant = tenants.get(rt.key);
+  if (selectedGameFor(tenant) !== 'NovaRun') return false;
+  if (Number.isSafeInteger(Number(tenant?.robloxUserId)) && Number(tenant.robloxUserId) > 0) {
+    enqueueRawEvent(rt, event, 'NovaRun');
+  }
+  return true;
 }
 
 // บัญชีที่ไม่มีชื่อ Roblox (บัญชี Test ที่ไม่ได้ใส่ชื่อ): Gift แสดงบนหน้าเว็บอย่างเดียว
@@ -496,15 +546,14 @@ function handleLikes(rt, likeCount, username, source) {
   const oldTotal = rt.likeTotal;
   rt.likeTotal += likeCount;
 
-  if (source === 'tiktok') {
-    enqueueRawEvent(rt, {
+  if (source === 'tiktok' && queueNovaRunEvent(rt, {
       type: 'like',
       value: likeCount,
       username: String(username).slice(0, 64),
       likeUserTotal: newUser,
       likeTotal: rt.likeTotal,
-    });
-  }
+    })) return 0;
+  if (selectedGameFor(t) === 'NovaRun') return 0;
 
   const budget = { left: MAX_ACTIONS_PER_EVENT };
   let matched = 0;
@@ -601,12 +650,19 @@ function handleGift(rt, data) {
   count = Math.min(count, MAX_REPEAT);
   if (count === 0) return;
 
-  enqueueRawEvent(rt, {
-    type: 'gift',
-    value: giftName.slice(0, 64),
-    count,
-    username: String(username).slice(0, 64),
-  });
+  const tenant = tenants.get(rt.key);
+  if (selectedGameFor(tenant) === 'NovaRun') {
+    queueNovaRunEvent(rt, {
+      type: 'gift', value: giftName.slice(0, 64), count,
+      username: String(username).slice(0, 64),
+    });
+    const linked = Number.isSafeInteger(Number(tenant?.robloxUserId)) && Number(tenant.robloxUserId) > 0;
+    if (linked) rt.giftsQueued += count;
+    addRecent(rt, { id: `${BOOT_ID}-n${nextId++}`, giftName, ability: 'NovaRun ActionsPanel', username,
+      source: 'tiktok', at: Date.now(), delivery: linked ? 'queued' : 'web-only' });
+    console.log(`[${rt.key}] ${username} sent ${giftName} x${count} to NovaRun rules`);
+    return;
+  }
 
   const matched = fireTrigger(rt, 'gift', { value: giftName, times: count, username, source: 'tiktok', label: giftName });
   if (!matched) {
@@ -641,20 +697,20 @@ function attachHandlers(rt, connection, gen) {
     });
   listen(WebcastEvent.CHAT, (d) => {
     const text = String(d.comment ?? '');
-    enqueueRawEvent(rt, { type: 'chat', value: text.slice(0, 200), username: String(viewerOf(d)).slice(0, 64) });
+    if (queueNovaRunEvent(rt, { type: 'chat', value: text.slice(0, 200), username: String(viewerOf(d)).slice(0, 64) })) return;
     fireTrigger(rt, 'chat', { value: text, username: viewerOf(d), source: 'tiktok', label: `แชท: ${text.slice(0, 30)}` });
   });
   listen(WebcastEvent.LIKE, (d) => handleLikes(rt, Number(d.likeCount) || 0, viewerOf(d), 'tiktok'));
   listen(WebcastEvent.FOLLOW, (d) => {
-    enqueueRawEvent(rt, { type: 'follow', username: String(viewerOf(d)).slice(0, 64) });
+    if (queueNovaRunEvent(rt, { type: 'follow', username: String(viewerOf(d)).slice(0, 64) })) return;
     fireTrigger(rt, 'follow', { username: viewerOf(d), source: 'tiktok', label: 'กดติดตาม' });
   });
   listen(WebcastEvent.SHARE, (d) => {
-    enqueueRawEvent(rt, { type: 'share', username: String(viewerOf(d)).slice(0, 64) });
+    if (queueNovaRunEvent(rt, { type: 'share', username: String(viewerOf(d)).slice(0, 64) })) return;
     fireTrigger(rt, 'share', { username: viewerOf(d), source: 'tiktok', label: 'แชร์ไลฟ์' });
   });
   listen(WebcastEvent.MEMBER, (d) => {
-    enqueueRawEvent(rt, { type: 'join', username: String(viewerOf(d)).slice(0, 64) });
+    if (queueNovaRunEvent(rt, { type: 'join', username: String(viewerOf(d)).slice(0, 64) })) return;
     fireTrigger(rt, 'join', { username: viewerOf(d), source: 'tiktok', label: 'เข้าห้องไลฟ์' });
   });
 
@@ -869,7 +925,29 @@ app.get('/api/me', requireAuth, (req, res) => {
     expiresAt: t.expiresAt,
     plan: planOf(t),
     lastTikTok: t.lastTikTok ?? null,
+    games: gamesFor(t).map((gameId) => ({ id: gameId, label: GAMES[gameId].label })),
+    selectedGame: selectedGameFor(t),
   });
+});
+
+app.post('/api/select-game', requireTenant, async (req, res) => {
+  const gameId = typeof req.body?.gameId === 'string' ? req.body.gameId : '';
+  const tenant = req.tenant;
+  if (!gamesFor(tenant).includes(gameId)) {
+    return res.status(403).json({ error: 'This game is not enabled for your account.' });
+  }
+  const updated = { ...tenant, selectedGame: gameId };
+  try {
+    await saveTenant(updated);
+  } catch (err) {
+    console.error('game selection save failed:', err.message);
+    return res.status(500).json(SAVE_FAILED);
+  }
+  if (selectedGameFor(tenant) !== gameId) {
+    const rt = runtimes.get(key(tenant));
+    if (rt) { rt.events.length = 0; rt.rawEvents.length = 0; }
+  }
+  res.json({ ok: true, selectedGame: gameId, label: GAMES[gameId].label });
 });
 
 /* ------------------------------------------------------------------ */
@@ -952,7 +1030,18 @@ app.post('/api/disconnect', requireTenant, (req, res) => {
 
 // รายการ Gift สำหรับช่อง Mock บนเว็บ พร้อมคำสั่งตามกฎของผู้เช่า
 app.get('/api/gifts', requireAuth, (req, res) => {
-  const rules = req.auth.role === 'tenant' ? rulesOf(req.auth.tenant) : defaultRules();
+  const tenant = req.auth.role === 'tenant' ? req.auth.tenant : null;
+  const gameId = tenant ? selectedGameFor(tenant) : 'GhostRun';
+  if (gameId === 'NovaRun') {
+    return res.json({
+      gameId,
+      gameLabel: GAMES[gameId].label,
+      actionSource: 'roblox-rules',
+      gifts: GIFT_CATALOG.map((gift) => ({ gift: gift.name, ability: 'NovaRun ActionsPanel', implemented: true })),
+      abilities: [],
+    });
+  }
+  const rules = tenant ? rulesOf(tenant) : defaultRules();
   const actionsFor = (gift) =>
     rules
       .filter((r) => r.trigger.type === 'gift' && String(r.trigger.value) === gift)
@@ -964,7 +1053,7 @@ app.get('/api/gifts', requireAuth, (req, res) => {
     return { gift, ability: acts.length ? acts.join(', ') : 'no rule', implemented: acts.length > 0 };
   });
   gifts.sort((a, b) => Number(b.implemented) - Number(a.implemented)); // มีกฎขึ้นก่อน
-  res.json({ gifts, abilities: ABILITIES.map((a) => a.id) });
+  res.json({ gameId, gameLabel: GAMES[gameId].label, actionSource: 'connector-rules', gifts, abilities: ABILITIES.map((a) => a.id) });
 });
 
 // Mock: จำลองเหตุการณ์ผ่านกฎของผู้เช่า (gift / chat / like / follow / share / join)
@@ -989,6 +1078,26 @@ app.post('/api/test-gift', (req, res) => {
   const repeatCount = Number.isInteger(req.body?.repeatCount)
     ? Math.min(Math.max(req.body.repeatCount, 1), MAX_REPEAT)
     : 1;
+  const gameId = selectedGameFor(tenant);
+  if (gameId === 'NovaRun') {
+    if (type !== 'gift') return res.status(400).json({ error: 'Use NovaRun ActionsPanel to test this event type.' });
+    const giftName = typeof req.body?.giftName === 'string' ? req.body.giftName.trim().slice(0, 40) : '';
+    if (!giftName) return res.status(400).json({ error: 'giftName is required.' });
+    const queued = Number.isSafeInteger(Number(tenant.robloxUserId)) && Number(tenant.robloxUserId) > 0;
+    const entry = {
+      type: 'gift', value: giftName, count: repeatCount, username,
+      test: true,
+    };
+    if (queued) enqueueRawEvent(rt, entry, 'NovaRun');
+    addRecent(rt, { id: `${BOOT_ID}-n${nextId++}`, giftName, ability: 'NovaRun ActionsPanel', username,
+      source: 'mock', at: Date.now(), delivery: queued ? 'queued' : 'web-only' });
+    res.json({
+      ok: true, matched: queued ? 1 : 0, queued, gameId,
+      created: queued ? [{ ability: 'NovaRun ActionsPanel' }] : [],
+    });
+    return;
+  }
+
   const before = rt.recent[0]?.id;
   let matched = 0;
 
@@ -1037,6 +1146,8 @@ function publicTenant(t) {
     plan: planOf(t),
     disabled: !!t.disabled,
     active: isActive(t),
+    games: gamesFor(t),
+    selectedGame: selectedGameFor(t),
     tiktok: rt && rt.state !== 'idle' ? { state: rt.state, username: rt.username } : null,
     queued: rt ? rt.events.length : 0,
   };
@@ -1058,6 +1169,7 @@ app.post('/api/admin/tenants', requireAdmin, async (req, res) => {
   const robloxName = typeof req.body?.robloxName === 'string' ? req.body.robloxName.trim() : '';
   const plan = ['lifetime', 'rental', 'test'].includes(req.body?.plan) ? req.body.plan : null;
   const days = plan === 'lifetime' ? null : parseDays(req.body?.days);
+  const games = req.body?.games === undefined ? ['NovaRun'] : parseGames(req.body.games);
 
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || id.toLowerCase() === 'admin') {
     return res.status(400).json({ error: 'ID must be 1-32 chars (A-Z, 0-9, _ -) and not "admin".' });
@@ -1067,6 +1179,7 @@ app.post('/api/admin/tenants', requireAdmin, async (req, res) => {
     return res.status(400).json({ error: 'Invalid Roblox username (3-20 chars: letters, numbers, _).' });
   }
   if (days === undefined) return res.status(400).json({ error: 'Days must be between 0 and 3650.' });
+  if (!games) return res.status(400).json({ error: 'Choose at least one valid game.' });
   if (plan === 'rental' && !days) return res.status(400).json({ error: 'Rental needs a number of days (1-3650).' });
   if (tenants.has(id.toLowerCase())) return res.status(409).json({ error: 'This ID already exists.' });
   if (needsRoblox && findTenantByRoblox(robloxName)) {
@@ -1084,6 +1197,8 @@ app.post('/api/admin/tenants', requireAdmin, async (req, res) => {
     plan: plan === 'test' ? 'test' : days ? 'rental' : 'lifetime',
     expiresAt: days ? Date.now() + days * 86400000 : null,
     disabled: false,
+    games,
+    selectedGame: games[0],
   };
   try {
     await saveTenant(t);
@@ -1117,6 +1232,12 @@ app.patch('/api/admin/tenants/:id', requireAdmin, async (req, res) => {
     t.robloxName = name;
   }
   if (body.newKey === true) t.gameKey = newGameKey(); // คีย์เก่าใช้ไม่ได้ทันที (การผูกเดิมยังอยู่)
+  if (body.games !== undefined) {
+    const games = parseGames(body.games);
+    if (!games) return res.status(400).json({ error: 'Choose at least one valid game.' });
+    t.games = games;
+    if (!games.includes(t.selectedGame)) t.selectedGame = games[0];
+  }
   if (body.plan === 'lifetime') {
     // เปลี่ยนเป็นซื้อขาด: ไม่มีวันหมดอายุ
     t.plan = 'lifetime';
@@ -1148,6 +1269,10 @@ app.patch('/api/admin/tenants/:id', requireAdmin, async (req, res) => {
   } catch (err) {
     console.error('save failed:', err.message);
     return res.status(500).json(SAVE_FAILED);
+  }
+  if (current.selectedGame !== t.selectedGame) {
+    const rt = runtimes.get(key(t));
+    if (rt) { rt.events.length = 0; rt.rawEvents.length = 0; }
   }
   if (!isActive(t)) {
     const rt = runtimes.get(key(t));
@@ -1250,10 +1375,17 @@ function recordKeyFail(userId) {
 app.post('/api/game/redeem', requireBridgeKey, async (req, res) => {
   const userId = Number(req.body?.userId);
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const gameId = resolveGameId(req.body?.gameId, req.body?.placeId);
   if (!Number.isSafeInteger(userId) || userId <= 0 || !/^[A-Za-z0-9_]{3,20}$/.test(name)) {
     return res.status(400).json({ error: 'userId and name are required.' });
   }
-  const granted = (t) => ({ ok: true, tenantId: t.id, plan: planOf(t), expiresAt: t.expiresAt });
+  if (!gameId) return res.json({ ok: false, reason: 'unknown-game', message: 'This Roblox game is not configured.' });
+  const hasGame = (t) => gamesFor(t).includes(gameId);
+  const canPlay = (t) => hasGame(t) && selectedGameFor(t) === gameId;
+  const deniedGame = (t) => !hasGame(t)
+    ? denied('game-not-assigned', `Your account does not include ${GAMES[gameId].label}.`)
+    : denied('different-game-selected', `Select ${GAMES[gameId].label} on the connector page before joining.`);
+  const granted = (t) => ({ ok: true, tenantId: t.id, plan: planOf(t), expiresAt: t.expiresAt, gameId, games: gamesFor(t) });
   const denied = (reason, message) => ({ ok: false, reason, message });
 
   // ผูกด้วยคีย์ไว้แล้วเท่านั้น (จับด้วย UserId) ชื่อ Roblox ที่ Admin กรอกเองไม่นับ
@@ -1264,6 +1396,7 @@ app.post('/api/game/redeem', requireBridgeKey, async (req, res) => {
   if (!rawKey) {
     if (!bound) return res.json(denied('need-key', 'Enter your game key to play.'));
     if (!isActive(bound)) return res.json(denied('expired', 'Your access has expired or was disabled.'));
+    if (!canPlay(bound)) return res.json(deniedGame(bound));
     if (bound.robloxName !== name) {
       bound.robloxName = name; // ผู้เล่นเปลี่ยนชื่อ Roblox
       saveTenantInBackground(bound);
@@ -1280,6 +1413,7 @@ app.post('/api/game/redeem', requireBridgeKey, async (req, res) => {
     return res.json(denied('invalid', 'Invalid key. Check it and try again.'));
   }
   if (!isActive(t)) return res.json(denied('expired', 'This key has expired or was disabled.'));
+  if (!canPlay(t)) return res.json(deniedGame(t));
   if (t.robloxUserId && String(t.robloxUserId) !== String(userId)) {
     recordKeyFail(userId);
     return res.json(denied('used', 'This key is already used by another Roblox account.'));
@@ -1313,6 +1447,9 @@ app.get('/api/game/rules', requireBridgeKey, (req, res) => {
   const t = findTenantByUserId(String(req.query.userId ?? ''));
   if (!t) return res.json({ ok: false, message: 'Enter your game key first.' });
   if (!isActive(t)) return res.json({ ok: false, message: 'Your access has expired or was disabled.' });
+  if (!gamesFor(t).includes('GhostRun') || selectedGameFor(t) !== 'GhostRun') {
+    return res.json({ ok: false, message: 'GhostRun is not the selected game for this account.' });
+  }
   res.json({ ok: true, tenantId: t.id, rules: rulesOf(t), isDefault: !Array.isArray(t.rules), catalog: CATALOG });
 });
 
@@ -1320,6 +1457,9 @@ app.put('/api/game/rules', requireBridgeKey, async (req, res) => {
   const t = findTenantByUserId(String(req.body?.userId ?? ''));
   if (!t) return res.json({ ok: false, message: 'Enter your game key first.' });
   if (!isActive(t)) return res.json({ ok: false, message: 'Your access has expired or was disabled.' });
+  if (!gamesFor(t).includes('GhostRun') || selectedGameFor(t) !== 'GhostRun') {
+    return res.json({ ok: false, message: 'GhostRun is not the selected game for this account.' });
+  }
   let rules;
   try {
     // reset: true (หรือ rules: null) = คืนค่าเริ่มต้น
@@ -1348,6 +1488,7 @@ app.get('/api/events', requireBridgeKey, (req, res) => {
   if (!player && !userId) return res.status(400).json({ error: 'player or userId query parameter is required.' });
   const t = tenantForPlayer(userId, player);
   if (!t || !isActive(t)) return res.json({ events: [] });
+  if (!gamesFor(t).includes('GhostRun') || selectedGameFor(t) !== 'GhostRun') return res.json({ events: [] });
   const rt = getRuntime(key(t));
   res.json({ events: rt.events.splice(0, 20) });
 });
@@ -1358,18 +1499,25 @@ app.get('/api/raw-events', requireBridgeKey, (req, res) => {
   const player = typeof req.query.player === 'string' ? req.query.player.trim().slice(0, 40) : '';
   const userId = typeof req.query.userId === 'string' ? req.query.userId.trim().slice(0, 20) : '';
   if (!player && !userId) return res.status(400).json({ error: 'player or userId query parameter is required.' });
+  const gameId = resolveGameId(req.query.gameId, req.query.placeId);
+  if (!gameId) return res.status(400).json({ error: 'A valid gameId/placeId is required.' });
 
   const tenant = tenantForPlayer(userId, player);
   if (!tenant) return res.json({ linked: false, state: 'unlinked', events: [] });
   if (!isActive(tenant)) return res.json({ linked: true, state: 'disabled', events: [] });
+  if (!gamesFor(tenant).includes(gameId)) return res.json({ linked: false, state: 'game-not-assigned', events: [] });
+  if (selectedGameFor(tenant) !== gameId) return res.json({ linked: false, state: 'different-game-selected', events: [] });
 
   const rt = getRuntime(key(tenant));
+  const matching = rt.rawEvents.filter((event) => (event.gameId || 'NovaRun') === gameId).slice(0, MAX_RAW_EVENTS_PER_POLL);
+  const consumed = new Set(matching.map((event) => event.id));
+  rt.rawEvents = rt.rawEvents.filter((event) => !consumed.has(event.id));
   res.json({
     linked: true,
     state: rt.state,
     username: rt.username,
     lastError: rt.lastError,
-    events: rt.rawEvents.splice(0, MAX_RAW_EVENTS_PER_POLL),
+    events: matching,
   });
 });
 
