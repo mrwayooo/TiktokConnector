@@ -428,6 +428,7 @@ function getRuntime(k) {
       gen: 0,
       giftsSeen: 0,
       giftsQueued: 0,
+      giftsUnnamed: 0,
       lastError: null,
       streaks: new Map(),
       recent: [], // เหตุการณ์ล่าสุด แสดงบนหน้าเว็บของผู้ใช้
@@ -578,6 +579,7 @@ function publicStatus(rt) {
     since: rt.since,
     giftsSeen: rt.giftsSeen,
     giftsQueued: rt.giftsQueued,
+    giftsUnnamed: rt.giftsUnnamed ?? 0,
     queuedEvents: rt.events.length,
     lastError: rt.lastError,
     recent: rt.recent,
@@ -626,24 +628,30 @@ function friendlyError(err) {
   return `Could not connect to TikTok LIVE: ${String(err?.message || 'unknown error').slice(0, 200)}`;
 }
 
+const GIFT_ID_NAMES = { 5655: 'Rose' };
+
 function handleGift(rt, data) {
   const details = data?.giftDetails ?? data?.giftMessage?.giftDetails ?? {};
-  const giftName = details.giftName
+  rt.giftsSeen++; // Count every GIFT event, even if its name cannot be read.
+
+  // Resolve a name from common payload shapes, then use the known giftId map.
+  let giftName = details.giftName
     ?? data?.extendedGiftInfo?.name
     ?? data?.giftMessage?.extendedGiftInfo?.name
-    ?? data?.giftName;
+    ?? data?.giftName
+    ?? GIFT_ID_NAMES[data?.giftId];
   const giftType = details.giftType ?? data?.giftType;
   const username = data?.user?.uniqueId ?? data?.uniqueId ?? 'UnknownViewer';
   const userId = data?.user?.userId ?? data?.userId ?? username;
   const repeatCount = Number.isInteger(data?.repeatCount) ? data.repeatCount : 1;
 
   if (typeof giftName !== 'string' || !giftName) {
+    rt.giftsUnnamed = (rt.giftsUnnamed ?? 0) + 1;
     // Log only structural metadata; do not log viewer names or the full event payload.
     const keys = data && typeof data === 'object' ? Object.keys(data).join(',') : typeof data;
-    console.warn(`[${rt.key}] TikTok GIFT event had no recognized gift name (giftId=${String(data?.giftId ?? 'unknown')}, keys=${keys})`);
+    console.warn(`[${rt.key}] GIFT without name: giftId=${data?.giftId ?? 'unknown'}, keys=${keys}`);
     return;
   }
-  rt.giftsSeen++;
 
   let count = 1;
   if (giftType === 1) {
@@ -994,6 +1002,7 @@ app.post('/api/connect', requireTenant, async (req, res) => {
   rt.lastError = null;
   rt.giftsSeen = 0;
   rt.giftsQueued = 0;
+  rt.giftsUnnamed = 0;
   activeTikTok.set(username.toLowerCase(), rt.key);
 
   // enableExtendedGiftInfo ปิดไว้: ตัวเลือกนี้ต้องใช้ Euler แผน Business (เสียเงิน)
