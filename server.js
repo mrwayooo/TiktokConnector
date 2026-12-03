@@ -543,7 +543,7 @@ function fireTrigger(rt, type, { value = null, times = 1, username, source, labe
 }
 
 // หัวใจ: นับสะสมรายคนและรวมทั้งไลฟ์ เรียกกฎทุกครั้งที่ข้ามเลข N
-function handleLikes(rt, likeCount, username, source) {
+function handleLikes(rt, likeCount, username, source, reportedTotal) {
   const t = tenants.get(rt.key);
   if (!t || !(likeCount > 0)) return 0;
   if (source === 'tiktok') {
@@ -554,7 +554,11 @@ function handleLikes(rt, likeCount, username, source) {
   const newUser = oldUser + likeCount;
   if (rt.likeByUser.size < 50000 || rt.likeByUser.has(username)) rt.likeByUser.set(username, newUser);
   const oldTotal = rt.likeTotal;
-  rt.likeTotal += likeCount;
+  const absoluteTotal = reportedTotal == null ? NaN : Number(reportedTotal);
+  // Connector 2.5.0 exposes the stream total as `total`; older versions used `totalLikeCount`.
+  rt.likeTotal = Number.isFinite(absoluteTotal) && absoluteTotal >= 0
+    ? Math.max(oldTotal + likeCount, absoluteTotal)
+    : oldTotal + likeCount;
 
   if (source === 'tiktok') {
     const route = queueNovaRunEvent(rt, {
@@ -742,7 +746,13 @@ function attachHandlers(rt, connection, gen) {
     if (queueNovaRunEvent(rt, { type: 'chat', value: text.slice(0, 200), username: String(viewerOf(d)).slice(0, 64) })) return;
     fireTrigger(rt, 'chat', { value: text, username: viewerOf(d), source: 'tiktok', label: `แชท: ${text.slice(0, 30)}` });
   });
-  listen(WebcastEvent.LIKE, (d) => handleLikes(rt, Number(d.likeCount) || 0, viewerOf(d), 'tiktok'));
+  listen(WebcastEvent.LIKE, (d) => handleLikes(
+    rt,
+    Number(d.likeCount ?? d.count) || 0,
+    viewerOf(d),
+    'tiktok',
+    d.totalLikeCount ?? d.total,
+  ));
   listen(WebcastEvent.FOLLOW, (d) => {
     if (queueNovaRunEvent(rt, { type: 'follow', username: String(viewerOf(d)).slice(0, 64) })) return;
     fireTrigger(rt, 'follow', { username: viewerOf(d), source: 'tiktok', label: 'กดติดตาม' });
