@@ -404,8 +404,7 @@ for (const t of tenants.values()) {
 /* ------------------------------------------------------------------ */
 const MAX_QUEUE = 200;
 const MAX_RAW_EVENTS = 500;
-const MAX_RAW_EVENTS_PER_POLL = 50; // keep equal to MaxEventsPerPoll in Roblox TikTokBridgeConfig
-const STALE_NON_GIFT_MS = 15000; // like/chat/join older than this are dropped so gifts never wait behind them
+const MAX_RAW_EVENTS_PER_POLL = 20;
 const MAX_REPEAT = 20;
 let nextId = 1;
 const BOOT_ID = Date.now().toString(36); // ID ไม่ซ้ำแม้รีสตาร์ท
@@ -430,6 +429,10 @@ function getRuntime(k) {
       giftsSeen: 0,
       giftsQueued: 0,
       giftsUnnamed: 0,
+      likeEventsSeen: 0,
+      likeEventsQueued: 0,
+      likeEventsUnroutable: 0,
+      likesSeen: 0,
       lastError: null,
       streaks: new Map(),
       recent: [], // เหตุการณ์ล่าสุด แสดงบนหน้าเว็บของผู้ใช้
@@ -463,8 +466,9 @@ function queueNovaRunEvent(rt, event) {
   if (selectedGameFor(tenant) !== 'NovaRun') return false;
   if (Number.isSafeInteger(Number(tenant?.robloxUserId)) && Number(tenant.robloxUserId) > 0) {
     enqueueRawEvent(rt, event, 'NovaRun');
+    return { queued: true };
   }
-  return true;
+  return { queued: false };
 }
 
 // บัญชีที่ไม่มีชื่อ Roblox (บัญชี Test ที่ไม่ได้ใส่ชื่อ): Gift แสดงบนหน้าเว็บอย่างเดียว
@@ -542,19 +546,30 @@ function fireTrigger(rt, type, { value = null, times = 1, username, source, labe
 function handleLikes(rt, likeCount, username, source) {
   const t = tenants.get(rt.key);
   if (!t || !(likeCount > 0)) return 0;
+  if (source === 'tiktok') {
+    rt.likeEventsSeen++;
+    rt.likesSeen += likeCount;
+  }
   const oldUser = rt.likeByUser.get(username) ?? 0;
   const newUser = oldUser + likeCount;
   if (rt.likeByUser.size < 50000 || rt.likeByUser.has(username)) rt.likeByUser.set(username, newUser);
   const oldTotal = rt.likeTotal;
   rt.likeTotal += likeCount;
 
-  if (source === 'tiktok' && queueNovaRunEvent(rt, {
+  if (source === 'tiktok') {
+    const route = queueNovaRunEvent(rt, {
       type: 'like',
       value: likeCount,
       username: String(username).slice(0, 64),
       likeUserTotal: newUser,
       likeTotal: rt.likeTotal,
-    })) return 0;
+    });
+    if (route) {
+      if (route.queued) rt.likeEventsQueued++;
+      else rt.likeEventsUnroutable++;
+      return 0;
+    }
+  }
   if (selectedGameFor(t) === 'NovaRun') return 0;
 
   const budget = { left: MAX_ACTIONS_PER_EVENT };
@@ -581,6 +596,11 @@ function publicStatus(rt) {
     giftsSeen: rt.giftsSeen,
     giftsQueued: rt.giftsQueued,
     giftsUnnamed: rt.giftsUnnamed ?? 0,
+    selectedGame: selectedGameFor(tenants.get(rt.key)),
+    likeEventsSeen: rt.likeEventsSeen,
+    likeEventsQueued: rt.likeEventsQueued,
+    likeEventsUnroutable: rt.likeEventsUnroutable,
+    likesSeen: rt.likesSeen,
     queuedEvents: rt.events.length,
     lastError: rt.lastError,
     recent: rt.recent,
@@ -600,6 +620,10 @@ function resetRuntime(rt) {
   rt.streaks.clear();
   rt.likeByUser.clear();
   rt.likeTotal = 0;
+  rt.likeEventsSeen = 0;
+  rt.likeEventsQueued = 0;
+  rt.likeEventsUnroutable = 0;
+  rt.likesSeen = 0;
 }
 
 function safeDisconnect(connection) {
@@ -632,29 +656,22 @@ function friendlyError(err) {
 const GIFT_ID_NAMES = { 5655: 'Rose' };
 
 function handleGift(rt, data) {
-  // tiktok-live-proto v3 puts gift info in `gift` (name/type/id); older versions use `giftDetails` (giftName/giftType).
-  const details = data?.giftDetails ?? data?.gift ?? data?.giftMessage?.giftDetails ?? {};
+  const details = data?.giftDetails ?? data?.giftMessage?.giftDetails ?? {};
   rt.giftsSeen++; // Count every GIFT event, even if its name cannot be read.
 
   // Resolve a name from common payload shapes, then use the known giftId map.
   let giftName = details.giftName
-    ?? details.name
     ?? data?.extendedGiftInfo?.name
     ?? data?.giftMessage?.extendedGiftInfo?.name
     ?? data?.giftName
     ?? GIFT_ID_NAMES[data?.giftId];
-  const giftType = details.giftType ?? details.type ?? data?.giftType;
-  const username = viewerOf(data);
-  const userId = data?.user?.userId ?? data?.user?.idStr ?? data?.user?.id ?? data?.userId ?? username;
+  const giftType = details.giftType ?? data?.giftType;
+  const username = data?.user?.uniqueId ?? data?.uniqueId ?? 'UnknownViewer';
+  const userId = data?.user?.userId ?? data?.userId ?? username;
   const repeatCount = Number.isInteger(data?.repeatCount) ? data.repeatCount : 1;
 
   if (typeof giftName !== 'string' || !giftName) {
     rt.giftsUnnamed = (rt.giftsUnnamed ?? 0) + 1;
-    if (!rt._loggedGiftShape) {
-      rt._loggedGiftShape = true;
-      const gk = data?.gift && typeof data.gift === 'object' ? Object.keys(data.gift).join(',') : String(data?.gift);
-      console.warn(`[${rt.key}] gift struct keys=${gk}; gift.name=${JSON.stringify(data?.gift?.name)}`);
-    }
     // Log only structural metadata; do not log viewer names or the full event payload.
     const keys = data && typeof data === 'object' ? Object.keys(data).join(',') : typeof data;
     console.warn(`[${rt.key}] GIFT without name: giftId=${data?.giftId ?? 'unknown'}, keys=${keys}`);
@@ -699,20 +716,7 @@ function handleGift(rt, data) {
   }
 }
 
-let warnedNoViewer = false;
-function viewerOf(d) {
-  // v3 User has displayId (the @handle) instead of uniqueId
-  const name = d?.user?.uniqueId ?? d?.user?.displayId ?? d?.uniqueId ?? d?.user?.nickname ?? d?.nickname;
-  if (typeof name === 'string' && name) return name;
-  if (!warnedNoViewer) {
-    warnedNoViewer = true;
-    // Log only field names (no personal data) to see where the viewer name lives.
-    const top = d && typeof d === 'object' ? Object.keys(d).join(',') : typeof d;
-    const user = d?.user && typeof d.user === 'object' ? Object.keys(d.user).join(',') : String(d?.user);
-    console.warn(`Viewer name not found. event keys=${top}; user keys=${user}`);
-  }
-  return 'UnknownViewer';
-}
+const viewerOf = (d) => d?.user?.uniqueId ?? d?.uniqueId ?? 'UnknownViewer';
 
 function attachHandlers(rt, connection, gen) {
   connection.on(WebcastEvent.GIFT, (data) => {
@@ -1024,6 +1028,10 @@ app.post('/api/connect', requireTenant, async (req, res) => {
   rt.giftsSeen = 0;
   rt.giftsQueued = 0;
   rt.giftsUnnamed = 0;
+  rt.likeEventsSeen = 0;
+  rt.likeEventsQueued = 0;
+  rt.likeEventsUnroutable = 0;
+  rt.likesSeen = 0;
   activeTikTok.set(username.toLowerCase(), rt.key);
 
   // enableExtendedGiftInfo ปิดไว้: ตัวเลือกนี้ต้องใช้ Euler แผน Business (เสียเงิน)
@@ -1548,13 +1556,7 @@ app.get('/api/raw-events', requireBridgeKey, (req, res) => {
   if (selectedGameFor(tenant) !== gameId) return res.json({ linked: false, state: 'different-game-selected', events: [] });
 
   const rt = getRuntime(key(tenant));
-  const nowMs = Date.now();
-  rt.rawEvents = rt.rawEvents.filter((e) => e.type === 'gift' || nowMs - e.createdAt < STALE_NON_GIFT_MS);
-  const forGame = rt.rawEvents.filter((event) => (event.gameId || 'NovaRun') === gameId);
-  const matching = [
-    ...forGame.filter((e) => e.type === 'gift'),
-    ...forGame.filter((e) => e.type !== 'gift'),
-  ].slice(0, MAX_RAW_EVENTS_PER_POLL);
+  const matching = rt.rawEvents.filter((event) => (event.gameId || 'NovaRun') === gameId).slice(0, MAX_RAW_EVENTS_PER_POLL);
   const consumed = new Set(matching.map((event) => event.id));
   rt.rawEvents = rt.rawEvents.filter((event) => !consumed.has(event.id));
   res.json({
@@ -1569,8 +1571,6 @@ app.get('/api/raw-events', requireBridgeKey, (req, res) => {
 /* ------------------------------------------------------------------ */
 /* Frontend                                                           */
 /* ------------------------------------------------------------------ */
-app.get('/favicon.ico', (_req, res) => res.status(204).end());
-
 app.get('/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
