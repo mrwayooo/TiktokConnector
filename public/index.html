@@ -515,9 +515,12 @@
 
       if (connected) {
         const unnamed = Number(s.giftsUnnamed || 0) > 0 ? `, unnamed ${s.giftsUnnamed}` : "";
+        const game = s.selectedGame ? ` · game ${s.selectedGame}` : "";
+        const likes = ` · hearts ${Number(s.likesSeen || 0)} (${Number(s.likeEventsSeen || 0)} events), queued ${Number(s.likeEventsQueued || 0)}`
+          + (Number(s.likeEventsUnroutable || 0) > 0 ? `, missing Roblox link ${Number(s.likeEventsUnroutable)}` : "");
         setStatus(!currentRoblox
-          ? `Connected to @${s.username} · gifts seen ${s.giftsSeen}${unnamed}`
-          : `Connected to @${s.username} · gifts seen ${s.giftsSeen}, queued ${s.giftsQueued}${unnamed}`, "connected");
+          ? `Connected to @${s.username} · gifts seen ${s.giftsSeen}${unnamed}${likes}${game}`
+          : `Connected to @${s.username} · gifts seen ${s.giftsSeen}, queued ${s.giftsQueued}${unnamed}${likes}${game}`, "connected");
       } else if (connecting) {
         setStatus(`Connecting to @${s.username}...`, "idle");
       } else if (s.lastError) {
