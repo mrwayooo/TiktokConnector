@@ -657,7 +657,18 @@ function friendlyError(err) {
   return `Could not connect to TikTok LIVE: ${String(err?.message || 'unknown error').slice(0, 200)}`;
 }
 
-const GIFT_ID_NAMES = { 5655: 'Rose' };
+const GIFT_ID_NAMES = {
+  5655: 'Rose',
+  5660: 'Hand Heart',
+};
+
+function normalizeGiftName(name) {
+  if (typeof name !== 'string') return name;
+  const clean = name.trim();
+  // Some TikTok event sources label this same catalog gift in plural form.
+  if (/^hand hearts?$/i.test(clean)) return 'Hand Heart';
+  return clean;
+}
 
 function handleGift(rt, data) {
   const details = data?.giftDetails ?? data?.giftMessage?.giftDetails ?? {};
@@ -665,11 +676,14 @@ function handleGift(rt, data) {
 
   // Resolve a name from common payload shapes, then use the known giftId map.
   let giftName = details.giftName
+    // tiktok-live-connector 2.5.0 exposes catalog metadata as event.gift.name.
+    ?? data?.gift?.name
     ?? data?.extendedGiftInfo?.name
     ?? data?.giftMessage?.extendedGiftInfo?.name
     ?? data?.giftName
-    ?? GIFT_ID_NAMES[data?.giftId];
-  const giftType = details.giftType ?? data?.giftType;
+    ?? GIFT_ID_NAMES[details.giftId ?? data?.giftId ?? data?.gift?.id];
+  giftName = normalizeGiftName(giftName);
+  const giftType = details.giftType ?? data?.gift?.type ?? data?.giftType;
   const username = data?.user?.uniqueId ?? data?.uniqueId ?? 'UnknownViewer';
   const userId = data?.user?.userId ?? data?.userId ?? username;
   const repeatCount = Number.isInteger(data?.repeatCount) ? data.repeatCount : 1;
@@ -678,7 +692,7 @@ function handleGift(rt, data) {
     rt.giftsUnnamed = (rt.giftsUnnamed ?? 0) + 1;
     // Log only structural metadata; do not log viewer names or the full event payload.
     const keys = data && typeof data === 'object' ? Object.keys(data).join(',') : typeof data;
-    console.warn(`[${rt.key}] GIFT without name: giftId=${data?.giftId ?? 'unknown'}, keys=${keys}`);
+    console.warn(`[${rt.key}] GIFT without name: giftId=${details.giftId ?? data?.giftId ?? 'unknown'}, keys=${keys}`);
     return;
   }
 
